@@ -38,8 +38,13 @@ or pull requests. Tests use synthetic values and a mocked provider client.
 - Tests: `bench --site <test site> run-tests --app offsite_backups` on a local
   developer bench. The classes named `UnitTest*` need no site and run with
   `python -m unittest` in a bench environment that has the provider SDKs.
-- CI on every pull request: `Server` (bench tests), `Frappe Linter` (pre-commit
+- CI on every pull request from a branch here: `Server` (bench tests), `Frappe Linter` (pre-commit
   and Semgrep), `Vulnerable Dependency Check` (pip-audit).
+- Pull requests from forks run no CI job: this repo is public and the runners are our own. GitHub counts
+  the skipped checks as passed.
+  Never approve a fork's run: with unchanged workflows nothing runs, with changed ones the fork's code runs on our
+  runners. To test such a PR, read its whole diff (`.github/` too), push its commits to a branch here and open a PR
+  from that branch. Merge that PR, not the fork's.
 - Get an independent review before merging; green CI is not a review.
 
 ## Deployment

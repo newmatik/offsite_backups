@@ -5,12 +5,17 @@ on:
     branches: [version-16]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: offsite-backups-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   tests:
+    # Shared self-hosted runners, public repo: a pull request from a fork runs nothing.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ vars.LINUX_RUNNER || 'beast' }}
     strategy:
       fail-fast: false

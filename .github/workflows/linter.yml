@@ -15,7 +15,8 @@ jobs:
   linter:
     name: 'Frappe Linter'
     runs-on: ${{ vars.LINUX_RUNNER || 'beast' }}
-    if: github.event_name == 'pull_request'
+    # Shared self-hosted runners, public repo: a pull request from a fork runs nothing.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +36,8 @@ jobs:
 
   deps-vulnerable-check:
     name: 'Vulnerable Dependency Check'
+    # Shared self-hosted runners, public repo: a pull request from a fork runs nothing.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ vars.LINUX_RUNNER || 'beast' }}
 
     steps:

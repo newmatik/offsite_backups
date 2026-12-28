@@ -5,6 +5,9 @@ on:
     branches: [version-16]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: offsite-backups-${{ github.ref }}
   cancel-in-progress: true

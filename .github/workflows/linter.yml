@@ -60,4 +60,7 @@ jobs:
         run: |
           pip install pip-audit
           cd ${GITHUB_WORKSPACE}
-          pip-audit --desc on .
+          # On shared runners platformdirs can refuse the default cache folder
+          # because others can write to the home folder. Keep the cache in the
+          # job's temp dir.
+          pip-audit --cache-dir "${RUNNER_TEMP}/pip-audit-cache" --desc on .

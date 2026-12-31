@@ -15,6 +15,7 @@ from rq.timeouts import JobTimeoutException
 from offsite_backups.offsite_backups.doctype.dropbox_settings.dropbox_settings import (
 	COLLISION_MANIFEST,
 	collision_folder,
+	collision_subfolder,
 	dropbox_content_hash,
 	get_uploaded_files_meta,
 	reconcile_folder,
@@ -124,6 +125,7 @@ class FakeDropbox:
 		self.entries = {}  # key -> (display path, bytes)
 		self.uploads = []
 		self.refused_prefix = None
+		self.on_upload = None
 
 	@staticmethod
 	def key(path):
@@ -151,6 +153,8 @@ class FakeDropbox:
 		if self.refused_prefix and self.key(path).startswith(self.key(self.refused_prefix)):
 			raise RuntimeError("upload refused")
 		self.uploads.append(path)
+		if self.on_upload:
+			self.on_upload(path)
 		return self.put(path, data)
 
 	def files_get_metadata(self, folder):
@@ -385,6 +389,102 @@ class UnitTestDropboxNameCollisions(TestCase):
 
 		self.assertEqual(write_status.call_args.args[0], "failed")
 		self.assertEqual(write_status.call_args.kwargs["summary"], summary)
+
+	def test_file_deleted_during_the_run_is_not_a_failure(self):
+		with tempfile.TemporaryDirectory() as folder:
+			(Path(folder) / "a.pdf").write_bytes(b"a")
+			(Path(folder) / "b.pdf").write_bytes(b"b")
+			client = FakeDropbox()
+			client.on_upload = lambda path: (Path(folder) / "b.pdf").unlink(missing_ok=True)
+
+			summary, failed = self.reconcile(folder, client, {"version": 1, "files": {}})
+
+			self.assertEqual(failed, [])
+			self.assertEqual(client.uploads, ["/private/files/a.pdf"])
+
+	def test_file_moving_back_to_its_plain_path_stays_listed_until_stored(self):
+		with tempfile.TemporaryDirectory() as folder:
+			(Path(folder) / "scan.pdf").write_bytes(b"current scan")
+			client = FakeDropbox()
+			client.put("/private/files/SCAN.pdf", b"old")
+			state = {"version": 1, "files": {}}
+			self.reconcile(folder, client, state)
+			del client.entries[FakeDropbox.key("/private/files/SCAN.pdf")]  # removed by hand
+			client.refused_prefix = "/private/files/"
+
+			summary, failed = self.reconcile(folder, client, state)
+
+			self.assertEqual([Path(name).name for name in failed], ["scan.pdf"])
+			self.assertEqual(self.restore(client), {"scan.pdf": b"current scan"})
+
+			client.refused_prefix = None
+			summary, failed = self.reconcile(folder, client, state)
+			self.assertFalse(failed)
+			manifest = client.read(f"{collision_folder('/private/files')}/{COLLISION_MANIFEST}")
+			self.assertNotIn(b"scan.pdf", manifest)
+			self.assertEqual(client.read("/private/files/scan.pdf"), b"current scan")
+
+	def unreadable(self, filepath):
+		if hasattr(os, "geteuid") and os.geteuid() == 0:
+			self.skipTest("root reads every file")
+		filepath.chmod(0)
+
+	def test_unreadable_lone_file_is_a_failure_not_a_collision(self):
+		with tempfile.TemporaryDirectory() as folder:
+			(Path(folder) / "plain.pdf").write_bytes(b"plain")
+			self.unreadable(Path(folder) / "plain.pdf")
+			client = FakeDropbox()
+
+			summary, failed = self.reconcile(folder, client, {"version": 1, "files": {}})
+
+			self.assertEqual(len(failed), 1)
+			self.assertEqual(summary["case_collisions"], 0)
+
+	def test_unreadable_plain_path_file_does_not_list_a_leftover_copy(self):
+		with tempfile.TemporaryDirectory() as folder:
+			(Path(folder) / "scan.pdf").write_bytes(b"current scan")
+			self.unreadable(Path(folder) / "scan.pdf")
+			client = FakeDropbox()
+			client.put("/private/files/scan.pdf", b"current scan")
+			subfolder = collision_subfolder("scan.pdf")
+			client.put(f"{collision_folder('/private/files')}/{subfolder}/scan.pdf", b"years old")
+
+			summary, failed = self.reconcile(folder, client, {"version": 1, "files": {}})
+
+			self.assertEqual(len(failed), 1)
+			self.assertEqual(self.restore(client), {"scan.pdf": b"current scan"})
+
+	def test_unreadable_file_with_an_older_copy_does_not_hold_back_its_group(self):
+		with tempfile.TemporaryDirectory() as folder:
+			if not can_hold(folder, "A.txt", "a.txt"):
+				self.skipTest("this filesystem folds case")
+			(Path(folder) / "A.txt").write_bytes(b"upper")
+			(Path(folder) / "a.txt").write_bytes(b"lower")
+			client = FakeDropbox()
+			state = {"version": 1, "files": {}}
+			self.reconcile(folder, client, state)
+			(Path(folder) / "A.txt").write_bytes(b"upper, changed")
+			self.unreadable(Path(folder) / "a.txt")
+
+			# Without its cached hash, a.txt has to be read again.
+			summary, failed = self.reconcile(folder, client, {"version": 1, "files": {}})
+
+			self.assertEqual([Path(name).name for name in failed], ["a.txt"])
+			self.assertEqual(self.restore(client), {"A.txt": b"upper, changed", "a.txt": b"lower"})
+
+	def test_last_timeout_sends_a_failure_mail(self):
+		with (
+			patch(f"{MODULE}.frappe.db", Mock(get_single_value=Mock(return_value=1))),
+			patch(f"{MODULE}.backup_to_dropbox", side_effect=JobTimeoutException("timed out")),
+			patch(f"{MODULE}.enqueue") as enqueue,
+			patch(f"{MODULE}.send_email") as send_email,
+			patch(f"{MODULE}.write_backup_status"),
+			self.assertRaises(JobTimeoutException),
+		):
+			take_backup_to_dropbox(retry_count=2)
+
+		enqueue.assert_not_called()
+		self.assertFalse(send_email.call_args.args[0])
 
 
 class TestDropboxSettings(IntegrationTestCase):

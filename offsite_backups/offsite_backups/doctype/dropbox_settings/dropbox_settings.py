@@ -127,6 +127,8 @@ def take_backup_to_dropbox(retry_count=0, upload_db_backup=True):
 				timeout=BACKUP_TIMEOUT,
 				**args,
 			)
+		else:
+			send_email(False, "Dropbox", "Dropbox Settings", "send_notifications_to", "Dropbox job timed out")
 		write_backup_status("failed", upload_db_backup=upload_db_backup, error="Dropbox job timed out")
 		raise
 	except Exception as exc:
@@ -173,16 +175,18 @@ def backup_to_dropbox(upload_db_backup=True):
 			(get_files_path(), "/files"),
 			(get_files_path(is_private=1), "/private/files"),
 		):
-			folder_summary = reconcile_folder(
-				path,
-				dropbox_folder,
-				dropbox_client,
-				state,
-				did_not_upload,
-				error_log,
-			)
+			try:
+				folder_summary = reconcile_folder(
+					path,
+					dropbox_folder,
+					dropbox_client,
+					state,
+					did_not_upload,
+					error_log,
+				)
+			finally:
+				save_sync_state(state)
 			summary["folders"][dropbox_folder] = folder_summary
-			save_sync_state(state)
 
 	return did_not_upload, error_log, summary
 
@@ -223,76 +227,86 @@ def reconcile_folder(path, dropbox_folder, dropbox_client, state, did_not_upload
 		state_key = f"{dropbox_folder}/{filepath.name}"
 		return stat.st_size, get_local_content_hash(filepath, state_key, stat, state)
 
-	hashes = {}
-	for index, filepath in enumerate(local_files, start=1):
+	def store(filepath, folder, remote, may_overwrite=True):
 		try:
-			hashes[filepath] = current_size_and_hash(filepath)
+			if folder != dropbox_folder and any(character in filepath.name for character in "\t\r\n"):
+				raise ValueError(f"{filepath.name!r} cannot be listed in the collision manifest")
+			return sync_file(
+				filepath, folder, remote, dropbox_client, counts, current_size_and_hash, may_overwrite
+			)
 		except Exception:
 			record_failure(str(filepath), did_not_upload, error_log)
+			return False
 
-		if index % 100 == 0:
-			save_sync_state(state)
+	def store_manifest(entries, remote):
+		try:
+			upload_collision_manifest(entries, alias_root, remote, dropbox_client)
+			return True
+		except Exception:
+			record_failure(f"{alias_root}/{COLLISION_MANIFEST}", did_not_upload, error_log)
+			return False
 
 	groups = {}
 	for filepath in local_files:
 		groups.setdefault(dropbox_name_key(filepath.name), []).append(filepath)
 
-	# Renamed files and the manifest go first; a plain path that holds other content is
-	# overwritten only once every file of its group is stored and listed.
-	manifest, keepers = [], []
+	# A plain path of a group with renamed files is stored only after the manifest, and
+	# not over other content while a file of the group has no copy in Dropbox.
+	hashes, manifest, deferred = {}, [], []
 	case_collisions = 0
-	for key, members in groups.items():
+	for index, (key, members) in enumerate(sorted(groups.items()), start=1):
+		unreadable = []
+		for filepath in members:
+			try:
+				hashes[filepath] = current_size_and_hash(filepath)
+			except FileNotFoundError:
+				pass  # deleted since the folder was listed
+			except Exception:
+				record_failure(str(filepath), did_not_upload, error_log)
+				unreadable.append(filepath)
 		remote = remote_files.get(key)
 		keeper = choose_plain_path_file([m for m in members if m in hashes], remote, hashes)
-		renamed = [filepath for filepath in members if filepath != keeper]
-		group_stored = all(filepath in hashes for filepath in members)
+		renamed = [m for m in members if m in hashes and m != keeper]
 		if len(members) > 1 or renamed:
 			case_collisions += 1
+		may_overwrite = True
+		for filepath in unreadable:
+			subfolder = collision_subfolder(filepath.name)
+			if subfolder not in remote_aliases:
+				may_overwrite = False
+			elif not (remote and remote.name in (filepath.name, unicodedata.normalize("NFC", filepath.name))):
+				manifest.append((subfolder, filepath.name))  # its older copy stays listed
 		for filepath in renamed:
 			subfolder = collision_subfolder(filepath.name)
-			try:
-				if filepath not in hashes:
-					raise FileNotFoundError(f"{filepath.name!r} could not be read")
-				if any(character in filepath.name for character in "\t\r\n"):
-					raise ValueError(f"{filepath.name!r} cannot be listed in the collision manifest")
-				folder = f"{alias_root}/{subfolder}"
-				sync_file(
-					filepath,
-					folder,
-					remote_aliases.get(subfolder),
-					dropbox_client,
-					counts,
-					current_size_and_hash,
-				)
+			stored = store(filepath, f"{alias_root}/{subfolder}", remote_aliases.get(subfolder))
+			if stored:
 				counts["renamed_files"] += 1
-			except Exception:
-				if filepath in hashes:  # an unreadable file was recorded above
-					record_failure(str(filepath), did_not_upload, error_log)
-				group_stored = False
-				if subfolder not in remote_aliases:
-					continue  # an older copy there stays listed
-			manifest.append((subfolder, filepath.name))
+			if stored or subfolder in remote_aliases:
+				manifest.append((subfolder, filepath.name))  # a failed file's older copy stays listed
+			elif filepath.exists():
+				may_overwrite = False
 		if keeper:
-			keepers.append((keeper, remote, group_stored, bool(renamed)))
+			# A file moving back from the collision folder stays listed until its plain copy exists.
+			subfolder = collision_subfolder(keeper.name)
+			entry = (subfolder, keeper.name) if subfolder in remote_aliases else None
+			if renamed or unreadable:
+				deferred.append((keeper, remote, may_overwrite, entry))
+				if entry:
+					manifest.append(entry)
+			elif not store(keeper, dropbox_folder, remote) and entry:
+				manifest.append(entry)
+		if index % 100 == 0:
+			save_sync_state(state)
 
-	manifest_stored = True
-	if manifest or remote_aliases:
-		try:
-			upload_collision_manifest(
-				manifest, alias_root, remote_aliases.get(COLLISION_MANIFEST), dropbox_client
-			)
-		except Exception:
-			record_failure(f"{alias_root}/{COLLISION_MANIFEST}", did_not_upload, error_log)
-			manifest_stored = False
-
-	for keeper, remote, group_stored, has_renamed in keepers:
-		may_overwrite = group_stored and (manifest_stored or not has_renamed)
-		try:
-			sync_file(
-				keeper, dropbox_folder, remote, dropbox_client, counts, current_size_and_hash, may_overwrite
-			)
-		except Exception:
-			record_failure(str(keeper), did_not_upload, error_log)
+	listed = sorted(manifest)
+	stored_manifest = (
+		store_manifest(listed, remote_aliases.get(COLLISION_MANIFEST)) if listed or remote_aliases else True
+	)
+	for keeper, remote, may_overwrite, entry in deferred:
+		if store(keeper, dropbox_folder, remote, may_overwrite and stored_manifest) and entry:
+			manifest.remove(entry)
+	if stored_manifest and sorted(manifest) != listed:
+		store_manifest(sorted(manifest), None)
 
 	return {
 		"local_files": len(local_files),
@@ -345,16 +359,20 @@ def matches(remote, size_and_hash):
 
 
 def sync_file(filepath, folder, remote, dropbox_client, counts, current_size_and_hash, may_overwrite=True):
-	"""Upload one file to a Dropbox folder unless the entry there already holds it."""
-	size_and_hash = current_size_and_hash(filepath)
+	"""Store one file in a Dropbox folder unless the entry there holds it; False if it is gone."""
+	try:
+		size_and_hash = current_size_and_hash(filepath)
+	except FileNotFoundError:
+		return False
 	if matches(remote, size_and_hash):
 		counts["verified_files"] += 1
-		return
+		return True
 	if remote and not may_overwrite:
-		raise RuntimeError(f"Kept {filepath.name}: another file of its name group is not stored yet")
+		raise RuntimeError(f"Kept {filepath.name}: another file of its name group has no copy yet")
 	upload_and_verify(filepath, folder, dropbox_client, expected_hash=size_and_hash[1])
 	counts["uploaded_files"] += 1
 	counts["uploaded_bytes"] += size_and_hash[0]
+	return True
 
 
 def record_failure(name, did_not_upload, error_log):

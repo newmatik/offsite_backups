@@ -4,6 +4,8 @@
 import hashlib
 import json
 import os
+import tempfile
+import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -29,6 +31,8 @@ BACKUP_QUEUE = "backup"
 BACKUP_TIMEOUT = 12 * 60 * 60
 SYNC_STATE_FILENAME = "dropbox-sync-state.json"
 BACKUP_STATUS_FILENAME = "dropbox-backup-status.json"
+COLLISION_FOLDER_SUFFIX = "-case-collisions"
+COLLISION_MANIFEST = "manifest.tsv"
 
 
 class DropboxSettings(Document):
@@ -182,14 +186,26 @@ def backup_to_dropbox(upload_db_backup=True):
 
 
 def reconcile_folder(path, dropbox_folder, dropbox_client, state, did_not_upload, error_log):
-	"""Reconcile regular local files against Dropbox size and content hashes."""
+	"""Reconcile regular local files against Dropbox size and content hashes.
+
+	Dropbox compares names without case and in composed Unicode form. Local names it would
+	treat as one are kept apart: one file keeps the plain path, every other one goes to
+	``collision_folder(dropbox_folder)/<subfolder>/`` under its exact name, and the
+	folder's manifest maps each subfolder to that name for the restore.
+	"""
 	path = Path(path)
 	if not path.exists():
 		return {"local_files": 0, "remote_files": 0, "uploaded_files": 0, "uploaded_bytes": 0}
 
 	remote_files = {
-		entry.name: entry
+		dropbox_name_key(entry.name): entry
 		for entry in get_uploaded_files_meta(dropbox_folder, dropbox_client)
+		if isinstance(entry, dropbox.files.FileMetadata)
+	}
+	alias_root = collision_folder(dropbox_folder)
+	remote_aliases = {
+		entry.path_lower[len(alias_root) + 1 :].split("/")[0]: entry
+		for entry in get_uploaded_files_meta(alias_root, dropbox_client, recursive=True)
 		if isinstance(entry, dropbox.files.FileMetadata)
 	}
 	local_files = sorted(
@@ -197,24 +213,16 @@ def reconcile_folder(path, dropbox_folder, dropbox_client, state, did_not_upload
 		for entry in path.iterdir()
 		if entry.name not in ignore_list and entry.is_file() and not entry.is_symlink()
 	)
-	uploaded_files = 0
-	uploaded_bytes = 0
-	verified_files = 0
+	counts = {"uploaded_files": 0, "uploaded_bytes": 0, "verified_files": 0, "renamed_files": 0}
 	initial_failure_count = len(did_not_upload)
 
+	hashes = {}
 	for index, filepath in enumerate(local_files, start=1):
 		try:
 			stat = filepath.stat()
 			state_key = f"{dropbox_folder}/{filepath.name}"
 			local_hash = get_local_content_hash(filepath, state_key, stat, state)
-			remote = remote_files.get(filepath.name)
-			if remote and int(remote.size) == stat.st_size and remote.content_hash == local_hash:
-				verified_files += 1
-				continue
-
-			upload_and_verify(filepath, dropbox_folder, dropbox_client, expected_hash=local_hash)
-			uploaded_files += 1
-			uploaded_bytes += stat.st_size
+			hashes[filepath] = (stat.st_size, local_hash)
 		except Exception:
 			did_not_upload.append(str(filepath))
 			error_log.append(frappe.get_traceback())
@@ -222,14 +230,116 @@ def reconcile_folder(path, dropbox_folder, dropbox_client, state, did_not_upload
 		if index % 100 == 0:
 			save_sync_state(state)
 
+	groups = {}
+	for filepath in local_files:
+		groups.setdefault(dropbox_name_key(filepath.name), []).append(filepath)
+
+	manifest = []
+	case_collisions = 0
+	for key, members in groups.items():
+		remote = remote_files.get(key)
+		hashed = [filepath for filepath in members if filepath in hashes]
+		keeper = choose_plain_path_file(hashed, remote, hashes)
+		renamed = [filepath for filepath in hashed if filepath != keeper]
+		if len(members) > 1 or renamed:
+			case_collisions += 1
+		# Store the renamed files first, so the plain path is only overwritten once they are safe.
+		targets = [(filepath, collision_subfolder(filepath.name)) for filepath in renamed]
+		if keeper:
+			targets.append((keeper, None))
+		for filepath, subfolder in targets:
+			folder = f"{alias_root}/{subfolder}" if subfolder else dropbox_folder
+			existing = remote_aliases.get(subfolder) if subfolder else remote
+			try:
+				if subfolder and any(character in filepath.name for character in "\t\r\n"):
+					raise ValueError(f"{filepath.name!r} cannot be listed in the collision manifest")
+				sync_file(filepath, hashes[filepath], folder, existing, dropbox_client, counts)
+			except Exception:
+				did_not_upload.append(str(filepath))
+				error_log.append(frappe.get_traceback())
+				continue
+			if subfolder:
+				counts["renamed_files"] += 1
+				manifest.append((subfolder, filepath.name))
+
+	if manifest or remote_aliases:
+		try:
+			upload_collision_manifest(
+				manifest, alias_root, remote_aliases.get(COLLISION_MANIFEST), dropbox_client
+			)
+		except Exception:
+			did_not_upload.append(f"{alias_root}/{COLLISION_MANIFEST}")
+			error_log.append(frappe.get_traceback())
+
 	return {
 		"local_files": len(local_files),
 		"remote_files": len(remote_files),
-		"verified_files": verified_files,
-		"uploaded_files": uploaded_files,
-		"uploaded_bytes": uploaded_bytes,
+		**counts,
+		"case_collisions": case_collisions,
 		"failed_files": len(did_not_upload) - initial_failure_count,
 	}
+
+
+def dropbox_name_key(name):
+	"""Return a name as Dropbox compares it: composed (NFC) and without case."""
+	return unicodedata.normalize("NFC", name).casefold()
+
+
+def collision_folder(dropbox_folder):
+	"""Return the sibling folder that holds files Dropbox cannot keep under their plain name."""
+	return f"{dropbox_folder}{COLLISION_FOLDER_SUFFIX}"
+
+
+def collision_subfolder(name):
+	"""Return a stable, lowercase subfolder for one exact local name."""
+	return hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def choose_plain_path_file(members, remote, hashes):
+	"""Pick the one file of a name group that may use the plain Dropbox path, or None.
+
+	Dropbox keeps a name's case as first created, so only a file whose name the entry
+	there shows (exactly, or composed) may use it. With no entry, a composed name is
+	preferred, as Dropbox shows names composed. A file Dropbox already holds wins.
+	"""
+	if remote is None:
+		tiers = [[m for m in members if m.name == unicodedata.normalize("NFC", m.name)], members]
+	else:
+		tiers = [
+			[m for m in members if m.name == remote.name],
+			[m for m in members if unicodedata.normalize("NFC", m.name) == remote.name],
+		]
+	for tier in tiers:
+		if tier:
+			return next((m for m in tier if matches(remote, hashes[m])), tier[0])
+	return None
+
+
+def matches(remote, size_and_hash):
+	"""Whether a Dropbox entry holds a file of this size and content hash."""
+	size, content_hash = size_and_hash
+	return bool(remote) and int(remote.size) == size and remote.content_hash == content_hash
+
+
+def sync_file(filepath, size_and_hash, folder, remote, dropbox_client, counts):
+	"""Upload one file to a Dropbox folder unless the entry there already holds it."""
+	if matches(remote, size_and_hash):
+		counts["verified_files"] += 1
+		return
+	upload_and_verify(filepath, folder, dropbox_client, expected_hash=size_and_hash[1])
+	counts["uploaded_files"] += 1
+	counts["uploaded_bytes"] += size_and_hash[0]
+
+
+def upload_collision_manifest(manifest, alias_root, remote, dropbox_client):
+	"""Upload the subfolder-to-name list of a collision folder when it changed."""
+	content = "folder\tname\n" + "".join(f"{sub}\t{name}\n" for sub, name in sorted(manifest))
+	with tempfile.TemporaryDirectory() as directory:
+		manifest_path = Path(directory) / COLLISION_MANIFEST
+		manifest_path.write_bytes(content.encode("utf-8", "surrogateescape"))
+		size_and_hash = (manifest_path.stat().st_size, dropbox_content_hash(manifest_path))
+		if not matches(remote, size_and_hash):
+			upload_and_verify(manifest_path, alias_root, dropbox_client, expected_hash=size_and_hash[1])
 
 
 def get_local_content_hash(filepath, state_key, stat, state):
@@ -321,9 +431,9 @@ def create_folder_if_not_exists(folder, dropbox_client):
 			raise
 
 
-def get_uploaded_files_meta(dropbox_folder, dropbox_client):
+def get_uploaded_files_meta(dropbox_folder, dropbox_client, recursive=False):
 	try:
-		response = dropbox_client.files_list_folder(dropbox_folder)
+		response = dropbox_client.files_list_folder(dropbox_folder, recursive=recursive)
 		entries = list(response.entries)
 		while response.has_more:
 			response = dropbox_client.files_list_folder_continue(response.cursor)

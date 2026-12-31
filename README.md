@@ -48,8 +48,9 @@ lists `folder<TAB>name` for each of them. To restore, copy the plain folder,
 then copy the one file in each listed subfolder to its name from the manifest.
 Subfolders the manifest no longer lists belong to files deleted since.
 `dropbox-backup-status.json` counts these files under `renamed_files` and the
-names involved under `case_collisions`; a file that could not be stored fails
-the run.
+groups of clashing names under `case_collisions`. A file that could not be
+stored fails the run; its plain path is then not overwritten while another file
+of its group is not stored.
 
 ## Contributing
 

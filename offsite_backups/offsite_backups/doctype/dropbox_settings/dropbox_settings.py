@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import unicodedata
 from datetime import UTC, datetime
@@ -99,7 +100,7 @@ def take_backups_if(freq):
 
 
 def take_backup_to_dropbox(retry_count=0, upload_db_backup=True):
-	did_not_upload, error_log = [], []
+	did_not_upload, error_log, summary = [], [], None
 	write_backup_status("running", upload_db_backup=upload_db_backup)
 	try:
 		if not cint(frappe.db.get_single_value("Dropbox Settings", "enabled")):
@@ -140,6 +141,7 @@ def take_backup_to_dropbox(retry_count=0, upload_db_backup=True):
 			upload_db_backup=upload_db_backup,
 			error=str(exc),
 			failed_files=did_not_upload,
+			summary=summary,
 		)
 		send_email(False, "Dropbox", "Dropbox Settings", "send_notifications_to", error_message)
 		raise
@@ -216,16 +218,17 @@ def reconcile_folder(path, dropbox_folder, dropbox_client, state, did_not_upload
 	counts = {"uploaded_files": 0, "uploaded_bytes": 0, "verified_files": 0, "renamed_files": 0}
 	initial_failure_count = len(did_not_upload)
 
+	def current_size_and_hash(filepath):
+		stat = filepath.stat()
+		state_key = f"{dropbox_folder}/{filepath.name}"
+		return stat.st_size, get_local_content_hash(filepath, state_key, stat, state)
+
 	hashes = {}
 	for index, filepath in enumerate(local_files, start=1):
 		try:
-			stat = filepath.stat()
-			state_key = f"{dropbox_folder}/{filepath.name}"
-			local_hash = get_local_content_hash(filepath, state_key, stat, state)
-			hashes[filepath] = (stat.st_size, local_hash)
+			hashes[filepath] = current_size_and_hash(filepath)
 		except Exception:
-			did_not_upload.append(str(filepath))
-			error_log.append(frappe.get_traceback())
+			record_failure(str(filepath), did_not_upload, error_log)
 
 		if index % 100 == 0:
 			save_sync_state(state)
@@ -234,42 +237,62 @@ def reconcile_folder(path, dropbox_folder, dropbox_client, state, did_not_upload
 	for filepath in local_files:
 		groups.setdefault(dropbox_name_key(filepath.name), []).append(filepath)
 
-	manifest = []
+	# Renamed files and the manifest go first; a plain path that holds other content is
+	# overwritten only once every file of its group is stored and listed.
+	manifest, keepers = [], []
 	case_collisions = 0
 	for key, members in groups.items():
 		remote = remote_files.get(key)
-		hashed = [filepath for filepath in members if filepath in hashes]
-		keeper = choose_plain_path_file(hashed, remote, hashes)
-		renamed = [filepath for filepath in hashed if filepath != keeper]
+		keeper = choose_plain_path_file([m for m in members if m in hashes], remote, hashes)
+		renamed = [filepath for filepath in members if filepath != keeper]
+		group_stored = all(filepath in hashes for filepath in members)
 		if len(members) > 1 or renamed:
 			case_collisions += 1
-		# Store the renamed files first, so the plain path is only overwritten once they are safe.
-		targets = [(filepath, collision_subfolder(filepath.name)) for filepath in renamed]
-		if keeper:
-			targets.append((keeper, None))
-		for filepath, subfolder in targets:
-			folder = f"{alias_root}/{subfolder}" if subfolder else dropbox_folder
-			existing = remote_aliases.get(subfolder) if subfolder else remote
+		for filepath in renamed:
+			subfolder = collision_subfolder(filepath.name)
 			try:
-				if subfolder and any(character in filepath.name for character in "\t\r\n"):
+				if filepath not in hashes:
+					raise FileNotFoundError(f"{filepath.name!r} could not be read")
+				if any(character in filepath.name for character in "\t\r\n"):
 					raise ValueError(f"{filepath.name!r} cannot be listed in the collision manifest")
-				sync_file(filepath, hashes[filepath], folder, existing, dropbox_client, counts)
-			except Exception:
-				did_not_upload.append(str(filepath))
-				error_log.append(frappe.get_traceback())
-				continue
-			if subfolder:
+				folder = f"{alias_root}/{subfolder}"
+				sync_file(
+					filepath,
+					folder,
+					remote_aliases.get(subfolder),
+					dropbox_client,
+					counts,
+					current_size_and_hash,
+				)
 				counts["renamed_files"] += 1
-				manifest.append((subfolder, filepath.name))
+			except Exception:
+				if filepath in hashes:  # an unreadable file was recorded above
+					record_failure(str(filepath), did_not_upload, error_log)
+				group_stored = False
+				if subfolder not in remote_aliases:
+					continue  # an older copy there stays listed
+			manifest.append((subfolder, filepath.name))
+		if keeper:
+			keepers.append((keeper, remote, group_stored, bool(renamed)))
 
+	manifest_stored = True
 	if manifest or remote_aliases:
 		try:
 			upload_collision_manifest(
 				manifest, alias_root, remote_aliases.get(COLLISION_MANIFEST), dropbox_client
 			)
 		except Exception:
-			did_not_upload.append(f"{alias_root}/{COLLISION_MANIFEST}")
-			error_log.append(frappe.get_traceback())
+			record_failure(f"{alias_root}/{COLLISION_MANIFEST}", did_not_upload, error_log)
+			manifest_stored = False
+
+	for keeper, remote, group_stored, has_renamed in keepers:
+		may_overwrite = group_stored and (manifest_stored or not has_renamed)
+		try:
+			sync_file(
+				keeper, dropbox_folder, remote, dropbox_client, counts, current_size_and_hash, may_overwrite
+			)
+		except Exception:
+			record_failure(str(keeper), did_not_upload, error_log)
 
 	return {
 		"local_files": len(local_files),
@@ -321,14 +344,25 @@ def matches(remote, size_and_hash):
 	return bool(remote) and int(remote.size) == size and remote.content_hash == content_hash
 
 
-def sync_file(filepath, size_and_hash, folder, remote, dropbox_client, counts):
+def sync_file(filepath, folder, remote, dropbox_client, counts, current_size_and_hash, may_overwrite=True):
 	"""Upload one file to a Dropbox folder unless the entry there already holds it."""
+	size_and_hash = current_size_and_hash(filepath)
 	if matches(remote, size_and_hash):
 		counts["verified_files"] += 1
 		return
+	if remote and not may_overwrite:
+		raise RuntimeError(f"Kept {filepath.name}: another file of its name group is not stored yet")
 	upload_and_verify(filepath, folder, dropbox_client, expected_hash=size_and_hash[1])
 	counts["uploaded_files"] += 1
 	counts["uploaded_bytes"] += size_and_hash[0]
+
+
+def record_failure(name, did_not_upload, error_log):
+	"""Note a file that did not reach Dropbox; a job timeout still ends the job."""
+	if isinstance(sys.exc_info()[1], JobTimeoutException):
+		raise
+	did_not_upload.append(name)
+	error_log.append(frappe.get_traceback())
 
 
 def upload_collision_manifest(manifest, alias_root, remote, dropbox_client):

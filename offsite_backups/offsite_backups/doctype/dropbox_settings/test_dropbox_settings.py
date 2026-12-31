@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import dropbox
 from frappe.tests import IntegrationTestCase
+from rq.timeouts import JobTimeoutException
 
 from offsite_backups.offsite_backups.doctype.dropbox_settings.dropbox_settings import (
 	COLLISION_MANIFEST,
@@ -17,6 +18,7 @@ from offsite_backups.offsite_backups.doctype.dropbox_settings.dropbox_settings i
 	dropbox_content_hash,
 	get_uploaded_files_meta,
 	reconcile_folder,
+	take_backup_to_dropbox,
 	upload_file_to_dropbox,
 )
 
@@ -226,6 +228,10 @@ class UnitTestDropboxNameCollisions(TestCase):
 				self.restore(client),
 				{"Invoice.pdf": b"first invoice", "invoice.pdf": b"second invoice", "other.pdf": b"other"},
 			)
+			manifest_upload = f"{collision_folder('/private/files')}/{COLLISION_MANIFEST}"
+			self.assertLess(
+				client.uploads.index(manifest_upload), client.uploads.index("/private/files/Invoice.pdf")
+			)
 
 	def test_collision_already_under_one_dropbox_name_restores_both(self):
 		with tempfile.TemporaryDirectory() as folder:
@@ -323,6 +329,62 @@ class UnitTestDropboxNameCollisions(TestCase):
 
 			self.assertEqual(len(failed), 1)
 			self.assertEqual(summary["failed_files"], 1)
+
+	def test_failed_renamed_upload_keeps_the_plain_path_it_would_overwrite(self):
+		with tempfile.TemporaryDirectory() as folder:
+			if not can_hold(folder, "A.txt", "a.txt"):
+				self.skipTest("this filesystem folds case")
+			(Path(folder) / "A.txt").write_bytes(b"upper")
+			(Path(folder) / "a.txt").write_bytes(b"lower")
+			client = FakeDropbox()
+			client.put("/private/files/A.txt", b"lower")
+			client.refused_prefix = collision_folder("/private/files") + "/"
+
+			summary, failed = self.reconcile(folder, client, {"version": 1, "files": {}})
+
+			self.assertEqual(sorted(Path(name).name for name in failed), ["A.txt", "a.txt"])
+			self.assertEqual(client.read("/private/files/A.txt"), b"lower")
+
+	def test_failed_renamed_upload_keeps_its_older_copy_listed(self):
+		with tempfile.TemporaryDirectory() as folder:
+			if not can_hold(folder, "A.txt", "a.txt"):
+				self.skipTest("this filesystem folds case")
+			(Path(folder) / "A.txt").write_bytes(b"upper")
+			(Path(folder) / "a.txt").write_bytes(b"lower")
+			client = FakeDropbox()
+			state = {"version": 1, "files": {}}
+			self.reconcile(folder, client, state)
+			(Path(folder) / "a.txt").write_bytes(b"lower, changed")
+			client.refused_prefix = collision_folder("/private/files") + "/"
+
+			summary, failed = self.reconcile(folder, client, state)
+
+			self.assertEqual([Path(name).name for name in failed], ["a.txt"])
+			self.assertEqual(self.restore(client), {"A.txt": b"upper", "a.txt": b"lower"})
+
+	def test_job_timeout_is_not_counted_as_a_failed_file(self):
+		with tempfile.TemporaryDirectory() as folder:
+			(Path(folder) / "plain.pdf").write_bytes(b"plain")
+			client = FakeDropbox()
+			client.files_upload = Mock(side_effect=JobTimeoutException("timed out"))
+
+			with self.assertRaises(JobTimeoutException):
+				self.reconcile(folder, client, {"version": 1, "files": {}})
+
+	def test_failed_run_keeps_the_summary_in_the_status(self):
+		summary = {"folders": {"/private/files": {"renamed_files": 1}}}
+		with (
+			patch(f"{MODULE}.frappe.db", Mock(get_single_value=Mock(return_value=1))),
+			patch(f"{MODULE}.backup_to_dropbox", return_value=(["a.txt"], ["error"], summary)),
+			patch(f"{MODULE}.frappe.get_traceback", return_value=""),
+			patch(f"{MODULE}.send_email"),
+			patch(f"{MODULE}.write_backup_status") as write_status,
+			self.assertRaises(RuntimeError),
+		):
+			take_backup_to_dropbox()
+
+		self.assertEqual(write_status.call_args.args[0], "failed")
+		self.assertEqual(write_status.call_args.kwargs["summary"], summary)
 
 
 class TestDropboxSettings(IntegrationTestCase):
